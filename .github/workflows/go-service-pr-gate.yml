@@ -125,7 +125,6 @@ jobs:
           go install github.com/betterleaks/betterleaks/v2@v2.0.3
 
           bl_status="ok"
-          bl_rc=0
           (
             cd workspace
             betterleaks config check --config "${BL_CONFIG}"
