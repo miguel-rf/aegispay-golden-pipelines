@@ -1,0 +1,128 @@
+rules:
+  - id: aegispay-go-jwt-unsafe-none-or-unverified
+    languages: [go]
+    severity: ERROR
+    message: >
+      Unsafe JWT verification pattern detected (ParseUnverified or UnsafeAllowNoneSignatureType).
+      Always verify signatures with an explicit algorithm allowlist (e.g. jwt.WithValidMethods).
+    metadata:
+      category: security
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+      owasp: "API2:2023 Broken Authentication"
+      security-severity: "9.1"
+    paths:
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: $P.ParseUnverified(...)
+      - pattern: jwt.UnsafeAllowNoneSignatureType
+
+  - id: aegispay-go-tls-insecure-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: >
+      tls.Config sets InsecureSkipVerify: true, disabling X.509 certificate verification and exposing
+      traffic to MitM attacks.
+    metadata:
+      category: security
+      cwe: "CWE-295: Improper Certificate Validation"
+      security-severity: "8.2"
+    paths:
+      exclude:
+        - "*_test.go"
+    pattern: |
+      tls.Config{..., InsecureSkipVerify: true, ...}
+
+  - id: aegispay-go-sql-sprintf
+    languages: [go]
+    severity: ERROR
+    message: >
+      Potential SQL injection: fmt.Sprintf output passed directly to a database query method.
+      Use parameterized placeholders ($1, $2, ...).
+    metadata:
+      category: security
+      cwe: "CWE-89: SQL Injection"
+      owasp: "API8:2023 Security Misconfiguration"
+      security-severity: "9.0"
+    paths:
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: $DB.Query($CTX, fmt.Sprintf(...), ...)
+      - pattern: $DB.QueryRow($CTX, fmt.Sprintf(...), ...)
+      - pattern: $DB.Exec($CTX, fmt.Sprintf(...), ...)
+      - pattern: $DB.Query(fmt.Sprintf(...), ...)
+      - pattern: $DB.QueryRow(fmt.Sprintf(...), ...)
+      - pattern: $DB.Exec(fmt.Sprintf(...), ...)
+
+  - id: aegispay-go-http-listen-no-timeouts
+    languages: [go]
+    severity: WARNING
+    message: >
+      http.ListenAndServe creates an HTTP server without ReadHeaderTimeout, ReadTimeout, or WriteTimeout,
+      leaving the service vulnerable to Slowloris/resource exhaustion. Use an explicit &http.Server{}.
+    metadata:
+      category: security
+      cwe: "CWE-400: Uncontrolled Resource Consumption"
+      security-severity: "5.8"
+    paths:
+      exclude:
+        - "*_test.go"
+    pattern: http.ListenAndServe($ADDR, $HANDLER)
+
+  - id: aegispay-go-math-rand-import
+    languages: [go]
+    severity: ERROR
+    message: >
+      math/rand is not cryptographically secure. Use crypto/rand for tokens, keys, or security identifiers.
+    metadata:
+      category: security
+      cwe: "CWE-338: Use of Cryptographically Weak PRNG"
+      security-severity: "7.5"
+    paths:
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: |
+          import "math/rand"
+      - pattern: |
+          import "math/rand/v2"
+
+  - id: aegispay-go-float-monetary-field
+    languages: [go]
+    severity: ERROR
+    message: >
+      Monetary field uses floating-point type (float32/float64). Financial amounts and ledger balances
+      must use integer minor units (int64 cents) to guarantee exact accounting precision.
+    metadata:
+      category: security
+      cwe: "CWE-681: Incorrect Conversion between Numeric Types"
+      security-severity: "7.8"
+    paths:
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: |
+          type $T struct {
+            ...
+            Amount float64
+            ...
+          }
+      - pattern: |
+          type $T struct {
+            ...
+            Amount float32
+            ...
+          }
+      - pattern: |
+          type $T struct {
+            ...
+            Balance float64
+            ...
+          }
+      - pattern: |
+          type $T struct {
+            ...
+            BalanceCents float64
+            ...
+          }

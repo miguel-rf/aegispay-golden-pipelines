@@ -1,0 +1,120 @@
+name: Golden Pipeline — OWASP ZAP OpenAPI DAST Scan
+
+on:
+  workflow_call:
+    inputs:
+      go_version:
+        description: "Go toolchain version to build the ephemeral target API"
+        type: string
+        required: false
+        default: "1.27.x"
+      openapi_path:
+        description: "Path inside caller repo to OpenAPI 3 specification"
+        type: string
+        required: false
+        default: "api/openapi.yaml"
+      api_package:
+        description: "Go main package path of the API binary"
+        type: string
+        required: false
+        default: "./cmd/api"
+      artifact_name:
+        description: "Uploaded artifact name for ZAP DAST report"
+        type: string
+        required: false
+        default: "aegispay-zap-dast-report"
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  zap-openapi-dast:
+    name: OWASP ZAP OpenAPI DAST (Ephemeral Loopback API)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner (egress audit)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache: false
+
+      - name: Start ephemeral API (--memory) and execute OWASP ZAP OpenAPI scan
+        env:
+          API_PKG: ${{ inputs.api_package }}
+          OPENAPI_PATH: ${{ inputs.openapi_path }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/zap-wrk
+          chmod 777 /tmp/zap-wrk
+          cp "${OPENAPI_PATH}" /tmp/zap-wrk/openapi.yaml
+
+          CGO_ENABLED=0 go build -trimpath -o /tmp/aegispay-dast-api "${API_PKG}"
+
+          ephemeral_val="$(openssl rand -hex 32)"
+          AEGISPAY_LISTEN_ADDR="127.0.0.1:8080" \
+          AEGISPAY_JWT_SECRET="${ephemeral_val}" \
+          AEGISPAY_SEED_DEMO="true" \
+            /tmp/aegispay-dast-api --memory > /tmp/zap-wrk/api.log 2>&1 &
+          api_pid=$!
+          trap 'kill "${api_pid}" >/dev/null 2>&1 || true' EXIT
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${ready}" -ne 1 ]; then
+            echo "ERROR: ephemeral target API did not become ready" >&2
+            cat /tmp/zap-wrk/api.log >&2
+            exit 1
+          fi
+
+          # Run OWASP ZAP API Scan against local OpenAPI definition (exits 0 clean, 2 WARN, 1/3 FAIL/ERROR).
+          set +e
+          docker run --rm --network=host \
+            -v /tmp/zap-wrk:/zap/wrk:rw \
+            ghcr.io/zaproxy/zaproxy:2.17.1 \
+            zap-api-scan.py -t /zap/wrk/openapi.yaml -f openapi \
+              -O http://127.0.0.1:8080 \
+              -J zap-report.json -r zap-report.html
+          zap_rc=$?
+          set -e
+
+          echo "OWASP ZAP exit code: ${zap_rc} (0=clean, 2=warnings only, 1/3=fail/error)"
+          {
+            echo "## OWASP ZAP OpenAPI DAST"
+            echo ""
+            echo "* **Target:** ephemeral loopback \`aegispay-api --memory\`"
+            echo "* **OpenAPI spec:** \`${OPENAPI_PATH}\`"
+            echo "* **Exit code:** \`${zap_rc}\` (fails only on HIGH/FAIL alerts; WARN=2 is reported for review)"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [ "${zap_rc}" -ne 0 ] && [ "${zap_rc}" -ne 2 ]; then
+            exit "${zap_rc}"
+          fi
+
+      - name: Upload ZAP DAST report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: /tmp/zap-wrk/zap-report.*
+          retention-days: 14

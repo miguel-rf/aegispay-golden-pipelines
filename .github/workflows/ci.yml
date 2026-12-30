@@ -1,0 +1,69 @@
+name: CI (Golden Pipelines Self-Audit)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  audit-workflows-and-rules:
+    name: actionlint, zizmor, Betterleaks v2 & Semgrep Rule Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner (egress audit)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - name: Run actionlint v1.7.12 on all workflows
+        run: |
+          set -euo pipefail
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint -version
+          actionlint -color
+
+      - name: Run zizmor v1.34.0 static security audit on all workflows
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/zizmor.tar.gz
+          tar -xzf /tmp/zizmor.tar.gz -C /tmp
+          /tmp/zizmor --version
+          /tmp/zizmor --offline --persona=auditor .github/workflows/
+
+      - name: Run Betterleaks v2.0.3 check
+        run: |
+          set -euo pipefail
+          go install github.com/betterleaks/betterleaks/v2@v2.0.3
+          betterleaks config check --config .betterleaks.toml
+          betterleaks fs . --config .betterleaks.toml --redact --exit-code 10
+
+      - name: Verify custom Semgrep fintech security rules with semgrep --test
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${PWD}/rules/semgrep:/rules:ro" \
+            semgrep/semgrep:1.190.0 \
+            semgrep --test --metrics=off --config /rules/go-fintech-security.yaml /rules/go-fintech-security.go
