@@ -49,10 +49,11 @@ jobs:
           actionlint -version
           actionlint -color
 
-      - name: Run zizmor v1.34.0 static security audit on all workflows
+      - name: Run zizmor v1.34.0 static security audit (SHA-256 verified binary)
         run: |
           set -euo pipefail
           curl -fsSL "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/zizmor.tar.gz
+          echo "00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50  /tmp/zizmor.tar.gz" | sha256sum -c -
           tar -xzf /tmp/zizmor.tar.gz -C /tmp
           /tmp/zizmor --version
           /tmp/zizmor --offline --persona=auditor .github/workflows/
@@ -64,10 +65,30 @@ jobs:
           betterleaks config check --config .betterleaks.toml
           betterleaks fs . --config .betterleaks.toml --redact --exit-code 10
 
-      - name: Verify custom Semgrep fintech security rules with semgrep --test
+      - name: Verify custom Semgrep fintech security rules (digest-pinned, --network=none)
         run: |
           set -euo pipefail
-          docker run --rm \
+          docker run --rm --network=none \
             -v "${PWD}/rules/semgrep:/rules:ro" \
-            semgrep/semgrep:1.190.0 \
-            semgrep --test --metrics=off --config /rules/go-fintech-security.yaml /rules/go-fintech-security.go
+            semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 \
+            semgrep --test --metrics=off --disable-version-check \
+              --config /rules/go-fintech-security.yaml /rules/go-fintech-security.go
+
+      - name: Self-test ZAP JSON High-risk gate evaluator (negative + positive synthetic reports)
+        run: |
+          set -euo pipefail
+          tmp_zap="$(mktemp -d)"
+          trap 'rm -rf "${tmp_zap}"' EXIT
+
+          cat <<'EOF' > "${tmp_zap}/high.json"
+          {"site":[{"alerts":[{"alert":"Remote OS Command Injection","riskcode":"3","riskdesc":"High (Medium)"}]}]}
+          EOF
+          cat <<'EOF' > "${tmp_zap}/warn.json"
+          {"site":[{"alerts":[{"alert":"Cross-Origin-Resource-Policy Header Missing","riskcode":"1","riskdesc":"Low (Medium)"}]}]}
+          EOF
+
+          high_cnt="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) >= 3)] | length' "${tmp_zap}/high.json")"
+          warn_cnt="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) >= 3)] | length' "${tmp_zap}/warn.json")"
+          echo "ZAP gate self-test -> high_report_count=${high_cnt} (expected 1), warn_report_count=${warn_cnt} (expected 0)"
+          test "${high_cnt}" -eq 1
+          test "${warn_cnt}" -eq 0

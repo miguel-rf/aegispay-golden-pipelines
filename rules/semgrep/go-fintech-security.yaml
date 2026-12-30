@@ -3,8 +3,8 @@ rules:
     languages: [go]
     severity: ERROR
     message: >
-      Unsafe JWT verification pattern detected (ParseUnverified or UnsafeAllowNoneSignatureType).
-      Always verify signatures with an explicit algorithm allowlist (e.g. jwt.WithValidMethods).
+      Unsafe JWT verification pattern detected (ParseUnverified, WithoutClaimsValidation, or UnsafeAllowNoneSignatureType).
+      Always verify signatures and claims with an explicit algorithm allowlist (e.g. jwt.WithValidMethods).
     metadata:
       category: security
       cwe: "CWE-347: Improper Verification of Cryptographic Signature"
@@ -16,13 +16,14 @@ rules:
     pattern-either:
       - pattern: $P.ParseUnverified(...)
       - pattern: jwt.UnsafeAllowNoneSignatureType
+      - pattern: jwt.WithoutClaimsValidation()
 
-  - id: aegispay-go-tls-insecure-skip-verify
+  - id: aegispay-go-tls-insecure-config
     languages: [go]
     severity: ERROR
     message: >
-      tls.Config sets InsecureSkipVerify: true, disabling X.509 certificate verification and exposing
-      traffic to MitM attacks.
+      Insecure TLS configuration detected (InsecureSkipVerify=true or legacy TLS < 1.2).
+      Enforce X.509 verification and TLS 1.2/1.3 minimum versions.
     metadata:
       category: security
       cwe: "CWE-295: Improper Certificate Validation"
@@ -30,15 +31,22 @@ rules:
     paths:
       exclude:
         - "*_test.go"
-    pattern: |
-      tls.Config{..., InsecureSkipVerify: true, ...}
+    pattern-either:
+      - pattern: |
+          tls.Config{..., InsecureSkipVerify: true, ...}
+      - pattern: $CFG.InsecureSkipVerify = true
+      - pattern: |
+          tls.Config{..., MinVersion: tls.VersionTLS10, ...}
+      - pattern: |
+          tls.Config{..., MinVersion: tls.VersionTLS11, ...}
 
-  - id: aegispay-go-sql-sprintf
+  - id: aegispay-go-sql-injection-taint
+    mode: taint
     languages: [go]
     severity: ERROR
     message: >
-      Potential SQL injection: fmt.Sprintf output passed directly to a database query method.
-      Use parameterized placeholders ($1, $2, ...).
+      Potential SQL injection: dynamically constructed SQL string (via fmt.Sprintf, string concatenation,
+      or strings.Builder) flows into a database query call. Use parameterized placeholders ($1, $2, ...).
     metadata:
       category: security
       cwe: "CWE-89: SQL Injection"
@@ -47,20 +55,46 @@ rules:
     paths:
       exclude:
         - "*_test.go"
-    pattern-either:
-      - pattern: $DB.Query($CTX, fmt.Sprintf(...), ...)
-      - pattern: $DB.QueryRow($CTX, fmt.Sprintf(...), ...)
-      - pattern: $DB.Exec($CTX, fmt.Sprintf(...), ...)
-      - pattern: $DB.Query(fmt.Sprintf(...), ...)
-      - pattern: $DB.QueryRow(fmt.Sprintf(...), ...)
-      - pattern: $DB.Exec(fmt.Sprintf(...), ...)
+    pattern-sources:
+      - patterns:
+          - pattern: fmt.Sprintf($FMT, ...)
+          - pattern-not: fmt.Sprintf($FMT, "...")
+      - patterns:
+          - pattern: '"..." + $X'
+          - pattern-not: '"..." + "..."'
+      - patterns:
+          - pattern: '$X + "..."'
+          - pattern-not: '"..." + "..."'
+    pattern-propagators:
+      - pattern: $SB.WriteString($FROM)
+        from: $FROM
+        to: $SB
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB.Query($CTX, $SQL, ...)
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern: $DB.QueryRow($CTX, $SQL, ...)
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern: $DB.Exec($CTX, $SQL, ...)
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern: $DB.Query($SQL, ...)
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern: $DB.QueryRow($SQL, ...)
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern: $DB.Exec($SQL, ...)
+          - focus-metavariable: $SQL
 
   - id: aegispay-go-http-listen-no-timeouts
     languages: [go]
     severity: WARNING
     message: >
-      http.ListenAndServe creates an HTTP server without ReadHeaderTimeout, ReadTimeout, or WriteTimeout,
-      leaving the service vulnerable to Slowloris/resource exhaustion. Use an explicit &http.Server{}.
+      http.ListenAndServe / ListenAndServeTLS creates an HTTP server without ReadHeaderTimeout, ReadTimeout,
+      or WriteTimeout, leaving the service vulnerable to Slowloris/resource exhaustion. Use an explicit &http.Server{}.
     metadata:
       category: security
       cwe: "CWE-400: Uncontrolled Resource Consumption"
@@ -68,7 +102,9 @@ rules:
     paths:
       exclude:
         - "*_test.go"
-    pattern: http.ListenAndServe($ADDR, $HANDLER)
+    pattern-either:
+      - pattern: http.ListenAndServe($ADDR, $HANDLER)
+      - pattern: http.ListenAndServeTLS($ADDR, $CERT, $KEY, $HANDLER)
 
   - id: aegispay-go-math-rand-import
     languages: [go]
@@ -117,6 +153,12 @@ rules:
       - pattern: |
           type $T struct {
             ...
+            AmountCents float64
+            ...
+          }
+      - pattern: |
+          type $T struct {
+            ...
             Balance float64
             ...
           }
@@ -124,5 +166,17 @@ rules:
           type $T struct {
             ...
             BalanceCents float64
+            ...
+          }
+      - pattern: |
+          type $T struct {
+            ...
+            Total float64
+            ...
+          }
+      - pattern: |
+          type $T struct {
+            ...
+            Fee float32
             ...
           }
