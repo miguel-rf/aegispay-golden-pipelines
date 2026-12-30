@@ -1,21 +1,21 @@
 package rules_test
 
+// ruleid: aegispay-go-math-rand-import
 import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	// ruleid: aegispay-go-math-rand-import
 	"math/rand"
 	"net/http"
 )
 
+// ruleid: aegispay-go-float-monetary-field
 type BadPayment struct {
-	// ruleid: aegispay-go-float-monetary-field
 	Amount float64
 }
 
+// ok: aegispay-go-float-monetary-field
 type GoodPayment struct {
-	// ok: aegispay-go-float-monetary-field
 	AmountCents int64
 }
 
