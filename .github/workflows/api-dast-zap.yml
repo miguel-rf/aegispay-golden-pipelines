@@ -1,4 +1,4 @@
-name: Golden Pipeline — OWASP ZAP OpenAPI DAST Scan
+name: Golden Pipeline — OWASP ZAP Authenticated OpenAPI DAST Scan
 
 on:
   workflow_call:
@@ -18,8 +18,18 @@ on:
         type: string
         required: false
         default: "./cmd/api"
+      devtoken_package:
+        description: "Go dev-only CLI package that mints a short-lived local test JWT (never exposes signing key to ZAP)"
+        type: string
+        required: false
+        default: "./cmd/devtoken"
+      auth_merchant:
+        description: "Synthetic demo merchant ID used for authenticated DAST coverage"
+        type: string
+        required: false
+        default: "merchant-demo-alpha"
       artifact_name:
-        description: "Uploaded artifact name for ZAP DAST report"
+        description: "Uploaded artifact name for sanitized ZAP DAST report"
         type: string
         required: false
         default: "aegispay-zap-dast-report"
@@ -53,23 +63,25 @@ jobs:
           go-version: ${{ inputs.go_version }}
           cache: false
 
-      - name: Start ephemeral API (--memory) and execute OWASP ZAP OpenAPI scan
+      - name: Start ephemeral API, verify authenticated business coverage & execute OWASP ZAP DAST (fail on High)
         env:
           API_PKG: ${{ inputs.api_package }}
+          DEVTOKEN_PKG: ${{ inputs.devtoken_package }}
+          AUTH_MERCHANT: ${{ inputs.auth_merchant }}
           OPENAPI_PATH: ${{ inputs.openapi_path }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/zap-wrk
+          mkdir -p /tmp/zap-wrk /tmp/zap-runtime
           chmod 777 /tmp/zap-wrk
           cp "${OPENAPI_PATH}" /tmp/zap-wrk/openapi.yaml
 
-          CGO_ENABLED=0 go build -trimpath -o /tmp/aegispay-dast-api "${API_PKG}"
+          CGO_ENABLED=0 go build -trimpath -o /tmp/zap-runtime/api "${API_PKG}"
 
           ephemeral_val="$(openssl rand -hex 32)"
           AEGISPAY_LISTEN_ADDR="127.0.0.1:8080" \
           AEGISPAY_JWT_SECRET="${ephemeral_val}" \
           AEGISPAY_SEED_DEMO="true" \
-            /tmp/aegispay-dast-api --memory > /tmp/zap-wrk/api.log 2>&1 &
+            /tmp/zap-runtime/api --memory > /tmp/zap-runtime/api.log 2>&1 &
           api_pid=$!
           trap 'kill "${api_pid}" >/dev/null 2>&1 || true' EXIT
 
@@ -83,38 +95,92 @@ jobs:
           done
           if [ "${ready}" -ne 1 ]; then
             echo "ERROR: ephemeral target API did not become ready" >&2
-            cat /tmp/zap-wrk/api.log >&2
+            cat /tmp/zap-runtime/api.log >&2
             exit 1
           fi
 
-          # Run OWASP ZAP API Scan against local OpenAPI definition (exits 0 clean, 2 WARN, 1/3 FAIL/ERROR).
+          # Mint a short-lived client JWT (15m) for ZAP; signing key stays isolated from ZAP container.
+          auth_hdr_val="$(AEGISPAY_JWT_SECRET="${ephemeral_val}" go run "${DEVTOKEN_PKG}" -merchant "${AUTH_MERCHANT}" -ttl 15m)"
+
+          # Pre-flight authenticated verification across ALL 4 protected endpoints before invoking ZAP.
+          accounts_json="$(curl -fsS -H "Authorization: Bearer ${auth_hdr_val}" http://127.0.0.1:8080/v1/accounts)"
+          op_id="$(printf '%s' "${accounts_json}" | jq -r '.accounts[] | select(.account_type=="OPERATING") | .id' | head -n 1)"
+          set_id="$(printf '%s' "${accounts_json}" | jq -r '.accounts[] | select(.account_type=="SETTLEMENT") | .id' | head -n 1)"
+          test -n "${op_id}"
+          test -n "${set_id}"
+
+          pay_json="$(curl -fsS -X POST http://127.0.0.1:8080/v1/payments \
+            -H "Authorization: Bearer ${auth_hdr_val}" \
+            -H "Content-Type: application/json" \
+            -H "Idempotency-Key: zap-preflight-1" \
+            -d "{\"source_account_id\":\"${op_id}\",\"destination_account_id\":\"${set_id}\",\"amount_cents\":100,\"currency\":\"EUR\",\"reference\":\"zap-preflight\"}")"
+          pay_id="$(printf '%s' "${pay_json}" | jq -r '.id')"
+          test -n "${pay_id}"
+          curl -fsS -H "Authorization: Bearer ${auth_hdr_val}" "http://127.0.0.1:8080/v1/payments/${pay_id}" >/dev/null
+          curl -fsS -H "Authorization: Bearer ${auth_hdr_val}" "http://127.0.0.1:8080/v1/audit-events?limit=5" >/dev/null
+          echo "Authenticated pre-flight passed across all 4 protected routes (accounts, create payment, get payment, audit events)."
+
+          # Run digest-pinned OWASP ZAP 2.17.1 with Bearer token scoped strictly to 127.0.0.1:8080 and -silent (no dynamic addon downloads).
           set +e
           docker run --rm --network=host \
+            -e "ZAP_AUTH_HEADER=Authorization" \
+            -e "ZAP_AUTH_HEADER_VALUE=Bearer ${auth_hdr_val}" \
+            -e "ZAP_AUTH_HEADER_SITE=127.0.0.1:8080" \
             -v /tmp/zap-wrk:/zap/wrk:rw \
-            ghcr.io/zaproxy/zaproxy:2.17.1 \
+            ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c \
             zap-api-scan.py -t /zap/wrk/openapi.yaml -f openapi \
               -O http://127.0.0.1:8080 \
-              -J zap-report.json -r zap-report.html
+              -J zap-report.json -r zap-report.html \
+              -z "-silent"
           zap_rc=$?
           set -e
 
-          echo "OWASP ZAP exit code: ${zap_rc} (0=clean, 2=warnings only, 1/3=fail/error)"
+          # Sanitize ephemeral Bearer token from generated reports before artifact upload.
+          for rpt in /tmp/zap-wrk/zap-report.json /tmp/zap-wrk/zap-report.html; do
+            if [ -f "${rpt}" ]; then
+              sed -i "s/${auth_hdr_val}/[REDACTED_EPHEMERAL_JWT]/g" "${rpt}"
+            fi
+          done
+
+          if [ ! -s /tmp/zap-wrk/zap-report.json ]; then
+            echo "ERROR: ZAP did not produce zap-report.json (exit=${zap_rc})" >&2
+            exit 1
+          fi
+          jq empty /tmp/zap-wrk/zap-report.json
+
+          high_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) >= 3)] | length' /tmp/zap-wrk/zap-report.json)"
+          med_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) == 2)] | length' /tmp/zap-wrk/zap-report.json)"
+          low_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) == 1)] | length' /tmp/zap-wrk/zap-report.json)"
+          auth_failures="$(grep -c 'security.auth_failed' /tmp/zap-runtime/api.log || true)"
+
+          echo "OWASP ZAP summary -> rc=${zap_rc} High=${high_alerts} Medium=${med_alerts} Low=${low_alerts} auth_401_logged=${auth_failures}"
+
           {
-            echo "## OWASP ZAP OpenAPI DAST"
+            echo "## OWASP ZAP Authenticated OpenAPI DAST"
             echo ""
-            echo "* **Target:** ephemeral loopback \`aegispay-api --memory\`"
-            echo "* **OpenAPI spec:** \`${OPENAPI_PATH}\`"
-            echo "* **Exit code:** \`${zap_rc}\` (fails only on HIGH/FAIL alerts; WARN=2 is reported for review)"
+            echo "* **Target:** ephemeral loopback \`aegispay-api --memory\` (Bearer JWT scoped to \`127.0.0.1:8080\`)"
+            echo "* **Pre-flight business coverage:** 4/4 protected routes verified (\`/v1/accounts\`, \`POST /v1/payments\`, \`GET /v1/payments/{id}\`, \`/v1/audit-events\`)"
+            echo "* **Alerts:** \`${high_alerts}\` High (blocking) · \`${med_alerts}\` Medium · \`${low_alerts}\` Low"
+            echo "* **Unauthenticated 401 responses logged during scan:** \`${auth_failures}\`"
+            echo "* **ZAP exit code:** \`${zap_rc}\` · **Gate rule:** fails (\`exit 1\`) on any \`High\` alert (\`riskcode >= 3\`) or operational ZAP error"
           } >> "${GITHUB_STEP_SUMMARY}"
 
           if [ "${zap_rc}" -ne 0 ] && [ "${zap_rc}" -ne 2 ]; then
+            echo "ERROR: ZAP operational failure (exit=${zap_rc})" >&2
             exit "${zap_rc}"
           fi
+          if [ "${high_alerts}" -gt 0 ]; then
+            echo "BLOCKED: OWASP ZAP reported ${high_alerts} High-risk alert(s)" >&2
+            exit 1
+          fi
 
-      - name: Upload ZAP DAST report
+      - name: Upload sanitized ZAP DAST report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact_name }}
-          path: /tmp/zap-wrk/zap-report.*
+          path: |
+            /tmp/zap-wrk/zap-report.json
+            /tmp/zap-wrk/zap-report.html
+          if-no-files-found: error
           retention-days: 14

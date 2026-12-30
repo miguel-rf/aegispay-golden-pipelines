@@ -8,6 +8,10 @@ on:
         type: string
         required: false
         default: "1.27.x"
+      product_id:
+        description: "Evaluated product identifier (PURL) required for product-bound OpenVEX matching"
+        type: string
+        required: true
       policy_path:
         description: "Path inside caller repo to ASPM policy JSON"
         type: string
@@ -37,12 +41,11 @@ on:
         description: "Pinned 40-char commit SHA of miguel-rf/aegispay-sec-engine"
         type: string
         required: false
-        default: "2b202bf9db26b0f2c0fb613eaa957c35788feb0b"
+        default: "997d314022f0847e9f7b1e6fb7d894a889341b10"
       rules_ref:
-        description: "Ref or 40-char commit SHA of miguel-rf/aegispay-golden-pipelines for local Semgrep rules"
+        description: "Required pinned 40-char commit SHA of miguel-rf/aegispay-golden-pipelines for local Semgrep rules"
         type: string
-        required: false
-        default: "main"
+        required: true
       offline_intel:
         description: "If true, skip live CISA KEV / FIRST EPSS / OSV HTTP queries"
         type: boolean
@@ -87,7 +90,7 @@ jobs:
           path: _tools/sec-engine
           persist-credentials: false
 
-      - name: Checkout custom Semgrep rules (Repo 2)
+      - name: Checkout pinned custom Semgrep rules (Repo 2)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: miguel-rf/aegispay-golden-pipelines
@@ -95,24 +98,96 @@ jobs:
           path: _tools/golden
           persist-credentials: false
 
+      - name: Enforce trusted guardrails from base commit and block inline suppressions (anti-PPE)
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          POLICY_PATH: ${{ inputs.policy_path }}
+          EXCEPTIONS_PATH: ${{ inputs.exceptions_path }}
+          VEX_PATH: ${{ inputs.vex_path }}
+          BASELINE_PATH: ${{ inputs.baseline_path }}
+          BL_CONFIG: ${{ inputs.betterleaks_config }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/aegispay-guardrails
+
+          guardrail_files=(
+            "${POLICY_PATH}"
+            "${EXCEPTIONS_PATH}"
+            "${VEX_PATH}"
+            "${BASELINE_PATH}"
+            "${BL_CONFIG}"
+            ".semgrepignore"
+          )
+
+          if [ -n "${PR_BASE_SHA}" ]; then
+            echo "Pull Request detected: enforcing guardrails from protected base ${PR_BASE_SHA}"
+
+            # 1) Block newly added inline scanner suppressions in PR diff (use separate governed exception PR instead).
+            set +e
+            suppressions="$(git -C workspace diff --unified=0 "${PR_BASE_SHA}...HEAD" | grep -E '^\+[^+].*(betterleaks:allow|gitleaks:allow|nosemgrep|trivy:ignore)')"
+            supp_rc=$?
+            set -e
+            if [ "${supp_rc}" -eq 0 ] && [ -n "${suppressions}" ]; then
+              echo "::error::Inline scanner suppression added by this PR; use a separate governed PR updating .aegispay/exceptions.json"
+              echo "${suppressions}" >&2
+              exit 1
+            fi
+
+            # 2) Warn visibly when a PR modifies guardrail or workflow files (changes apply only after merge).
+            changed_guardrails="$(git -C workspace diff --name-only "${PR_BASE_SHA}...HEAD" -- .aegispay .betterleaks.toml .semgrepignore .github || true)"
+            if [ -n "${changed_guardrails}" ]; then
+              while IFS= read -r cg; do
+                [ -n "${cg}" ] && echo "::warning::PR modifies guardrail/workflow file '${cg}' (evaluated using base rules until merged)"
+              done <<< "${changed_guardrails}"
+            fi
+
+            # 3) Overwrite workspace guardrails AND populate trusted dir strictly from PR_BASE_SHA.
+            for f in "${guardrail_files[@]}"; do
+              [ -n "${f}" ] || continue
+              rm -f -- "workspace/${f}"
+              if git -C workspace cat-file -e "${PR_BASE_SHA}:${f}" 2>/dev/null; then
+                mkdir -p "workspace/$(dirname "${f}")" "/tmp/aegispay-guardrails/$(dirname "${f}")"
+                git -C workspace show "${PR_BASE_SHA}:${f}" > "workspace/${f}"
+                cp "workspace/${f}" "/tmp/aegispay-guardrails/${f}"
+              fi
+            done
+          else
+            # Non-PR event (push/schedule/workflow_dispatch): copy committed guardrails from HEAD.
+            for f in "${guardrail_files[@]}"; do
+              [ -n "${f}" ] || continue
+              if [ -f "workspace/${f}" ]; then
+                mkdir -p "/tmp/aegispay-guardrails/$(dirname "${f}")"
+                cp "workspace/${f}" "/tmp/aegispay-guardrails/${f}"
+              fi
+            done
+          fi
+
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ inputs.go_version }}
           cache: false
 
-      - name: Prepare evidence directory and build pinned aegispay-sec-engine
+      - name: Prepare isolated output directories and build pinned aegispay-sec-engine
+        env:
+          SEC_ENGINE_REF: ${{ inputs.sec_engine_ref }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/aegispay-gate
-          chmod 777 /tmp/aegispay-gate
+          mkdir -p \
+            /tmp/aegispay-out/betterleaks \
+            /tmp/aegispay-out/govulncheck \
+            /tmp/aegispay-out/trivy \
+            /tmp/aegispay-out/semgrep \
+            /tmp/aegispay-out/gate
+          chmod 755 /tmp/aegispay-out /tmp/aegispay-out/betterleaks /tmp/aegispay-out/govulncheck /tmp/aegispay-out/trivy /tmp/aegispay-out/gate
+          chmod 777 /tmp/aegispay-out/semgrep
           (
             cd _tools/sec-engine
-            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=0.1.0-golden" -o /tmp/sec-engine ./cmd/sec-engine
+            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=0.1.1+${SEC_ENGINE_REF:0:8}" -o /tmp/sec-engine ./cmd/sec-engine
           )
           /tmp/sec-engine version
 
-      - name: Scanner 1 — Betterleaks v2.0.3 (working tree JSON + commit range)
+      - name: Scanner 1 — Betterleaks v2.0.3 (working tree JSON + commit range JSON)
         id: betterleaks_scan
         env:
           BL_CONFIG: ${{ inputs.betterleaks_config }}
@@ -124,13 +199,18 @@ jobs:
           set -euo pipefail
           go install github.com/betterleaks/betterleaks/v2@v2.0.3
 
-          bl_status="ok"
           (
             cd workspace
+            if [ ! -f "${BL_CONFIG}" ]; then
+              echo "ERROR: Betterleaks config '${BL_CONFIG}' not found" >&2
+              echo "status=failed" >> "${GITHUB_OUTPUT}"
+              echo "exit_code=2" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
             betterleaks config check --config "${BL_CONFIG}"
 
             set +e
-            betterleaks fs . --config "${BL_CONFIG}" --redact -o /tmp/aegispay-gate/betterleaks.json --exit-code 10
+            betterleaks fs . --config "${BL_CONFIG}" --redact -o /tmp/aegispay-out/betterleaks/fs.json --exit-code 10
             fs_rc=$?
             set -e
 
@@ -138,6 +218,12 @@ jobs:
               echo "betterleaks fs failed with operational code ${fs_rc}" >&2
               echo "status=failed" >> "${GITHUB_OUTPUT}"
               echo "exit_code=${fs_rc}" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            if [ ! -s /tmp/aegispay-out/betterleaks/fs.json ]; then
+              echo "betterleaks fs did not produce a non-empty JSON report" >&2
+              echo "status=failed" >> "${GITHUB_OUTPUT}"
+              echo "exit_code=2" >> "${GITHUB_OUTPUT}"
               exit 0
             fi
 
@@ -149,11 +235,12 @@ jobs:
               SCAN_RANGE="${PUSH_BEFORE_SHA}..${HEAD_SHA}"
             fi
 
-            git_rc=0
+            final_rc="${fs_rc}"
+            git_scanned="false"
             if [ -n "${SCAN_RANGE}" ]; then
               echo "Scanning commit range with Betterleaks git: ${SCAN_RANGE}"
               set +e
-              betterleaks git . --revision="${SCAN_RANGE}" --config "${BL_CONFIG}" --redact -o /tmp/aegispay-gate/betterleaks-git.json --exit-code 10
+              betterleaks git . --revision="${SCAN_RANGE}" --config "${BL_CONFIG}" --redact -o /tmp/aegispay-out/betterleaks/git.json --exit-code 10
               git_rc=$?
               set -e
               if [ "${git_rc}" -ne 0 ] && [ "${git_rc}" -ne 10 ]; then
@@ -162,15 +249,23 @@ jobs:
                 echo "exit_code=${git_rc}" >> "${GITHUB_OUTPUT}"
                 exit 0
               fi
-              # If commit-range scan caught a secret not present in HEAD working tree, prefer its report.
-              if [ "${fs_rc}" -eq 0 ] && [ "${git_rc}" -eq 10 ]; then
-                cp /tmp/aegispay-gate/betterleaks-git.json /tmp/aegispay-gate/betterleaks.json
-                fs_rc=10
+              if [ ! -s /tmp/aegispay-out/betterleaks/git.json ]; then
+                echo "betterleaks git did not produce a non-empty JSON report" >&2
+                echo "status=failed" >> "${GITHUB_OUTPUT}"
+                echo "exit_code=2" >> "${GITHUB_OUTPUT}"
+                exit 0
+              fi
+              git_scanned="true"
+              if [ "${git_rc}" -eq 10 ]; then
+                final_rc=10
               fi
             fi
 
-            echo "status=${bl_status}" >> "${GITHUB_OUTPUT}"
-            echo "exit_code=${fs_rc}" >> "${GITHUB_OUTPUT}"
+            {
+              echo "status=ok"
+              echo "exit_code=${final_rc}"
+              echo "git_scanned=${git_scanned}"
+            } >> "${GITHUB_OUTPUT}"
           )
 
       - name: Scanner 2 — govulncheck v1.11.0 (Go symbol reachability SARIF)
@@ -181,11 +276,11 @@ jobs:
           set +e
           (
             cd workspace
-            govulncheck -format sarif ./... > /tmp/aegispay-gate/govulncheck.sarif
+            govulncheck -format sarif ./... > /tmp/aegispay-out/govulncheck/govulncheck.sarif
           )
           gv_rc=$?
           set -e
-          if [ "${gv_rc}" -eq 0 ] && [ -s /tmp/aegispay-gate/govulncheck.sarif ]; then
+          if [ "${gv_rc}" -eq 0 ] && [ -s /tmp/aegispay-out/govulncheck/govulncheck.sarif ]; then
             echo "status=ok" >> "${GITHUB_OUTPUT}"
           else
             echo "status=failed" >> "${GITHUB_OUTPUT}"
@@ -201,40 +296,47 @@ jobs:
           scan-ref: workspace
           scanners: vuln,misconfig
           format: json
-          output: /tmp/aegispay-gate/trivy.json
+          output: /tmp/aegispay-out/trivy/trivy.json
           exit-code: "0"
           ignore-unfixed: false
 
-      - name: Scanner 4 — Semgrep OSS offline custom fintech Go rules (SARIF, zero telemetry)
+      - name: Scanner 4 — Semgrep OSS offline custom fintech Go rules (digest-pinned, --network=none)
         id: semgrep_scan
         run: |
           set -euo pipefail
           set +e
-          docker run --rm \
+          docker run --rm --network=none \
             -v "${PWD}/workspace:/src:ro" \
             -v "${PWD}/_tools/golden/rules/semgrep:/rules:ro" \
-            -v "/tmp/aegispay-gate:/out" \
-            semgrep/semgrep:1.190.0 \
-            semgrep scan --sarif --sarif-output=/out/semgrep.sarif --metrics=off \
+            -v "/tmp/aegispay-out/semgrep:/out" \
+            semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 \
+            semgrep scan --sarif --sarif-output=/out/semgrep.sarif \
+              --metrics=off --disable-version-check \
               --config /rules/go-fintech-security.yaml /src
           sg_rc=$?
           set -e
-          if [ "${sg_rc}" -eq 0 ] && [ -s /tmp/aegispay-gate/semgrep.sarif ]; then
+          if [ "${sg_rc}" -eq 0 ] && [ -s /tmp/aegispay-out/semgrep/semgrep.sarif ]; then
             echo "status=ok" >> "${GITHUB_OUTPUT}"
           else
             echo "status=failed" >> "${GITHUB_OUTPUT}"
           fi
           echo "exit_code=${sg_rc}" >> "${GITHUB_OUTPUT}"
 
-      - name: Evaluate ASPM policy via aegispay-sec-engine gate (fail-closed)
+      - name: Evaluate ASPM policy via aegispay-sec-engine v0.1.1 (fail-closed)
         env:
+          PRODUCT_ID: ${{ inputs.product_id }}
           POLICY_PATH: ${{ inputs.policy_path }}
           EXCEPTIONS_PATH: ${{ inputs.exceptions_path }}
           VEX_PATH: ${{ inputs.vex_path }}
           BASELINE_PATH: ${{ inputs.baseline_path }}
+          RULES_REF: ${{ inputs.rules_ref }}
           OFFLINE_INTEL: ${{ inputs.offline_intel }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          REPO_NAME: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
           BL_STATUS: ${{ steps.betterleaks_scan.outputs.status }}
           BL_RC: ${{ steps.betterleaks_scan.outputs.exit_code }}
+          BL_GIT_SCANNED: ${{ steps.betterleaks_scan.outputs.git_scanned }}
           GV_STATUS: ${{ steps.govuln_scan.outputs.status }}
           GV_RC: ${{ steps.govuln_scan.outputs.exit_code }}
           TRIVY_OUTCOME: ${{ steps.trivy_scan.outcome }}
@@ -245,55 +347,69 @@ jobs:
 
           trivy_status="failed"
           trivy_rc=1
-          if [ "${TRIVY_OUTCOME}" = "success" ] && [ -s /tmp/aegispay-gate/trivy.json ]; then
+          if [ "${TRIVY_OUTCOME}" = "success" ] && [ -s /tmp/aegispay-out/trivy/trivy.json ]; then
             trivy_status="ok"
             trivy_rc=0
           fi
 
-          cat <<EOF > /tmp/aegispay-gate/scanners-manifest.json
+          cat <<EOF > /tmp/aegispay-out/gate/scanners-manifest.json
           {
+            "schema_version": "1",
             "scanners": [
-              {"name": "betterleaks", "mandatory": true, "status": "${BL_STATUS:-failed}", "exit_code": ${BL_RC:-1}, "artifact": "betterleaks.json"},
-              {"name": "govulncheck", "mandatory": true, "status": "${GV_STATUS:-failed}", "exit_code": ${GV_RC:-1}, "artifact": "govulncheck.sarif"},
-              {"name": "trivy", "mandatory": true, "status": "${trivy_status}", "exit_code": ${trivy_rc}, "artifact": "trivy.json"},
-              {"name": "semgrep", "mandatory": true, "status": "${SG_STATUS:-failed}", "exit_code": ${SG_RC:-1}, "artifact": "semgrep.sarif"}
+              {"name": "betterleaks", "mandatory": true, "status": "${BL_STATUS:-failed}", "exit_code": ${BL_RC:-1}, "artifact": "betterleaks/fs.json"},
+              {"name": "govulncheck", "mandatory": true, "status": "${GV_STATUS:-failed}", "exit_code": ${GV_RC:-1}, "artifact": "govulncheck/govulncheck.sarif"},
+              {"name": "trivy", "mandatory": true, "status": "${trivy_status}", "exit_code": ${trivy_rc}, "artifact": "trivy/trivy.json"},
+              {"name": "semgrep", "mandatory": true, "status": "${SG_STATUS:-failed}", "exit_code": ${SG_RC:-1}, "artifact": "semgrep/semgrep.sarif"}
             ]
           }
           EOF
 
           gate_args=(
             "gate"
-            "--scanner-manifest" "/tmp/aegispay-gate/scanners-manifest.json"
+            "--scanner-manifest" "/tmp/aegispay-out/gate/scanners-manifest.json"
             "--cache-dir" "/tmp/aegispay-intel-cache"
-            "--out-json" "/tmp/aegispay-gate/gate-report.json"
-            "--out-md" "/tmp/aegispay-gate/gate-summary.md"
-            "--out-sarif" "/tmp/aegispay-gate/gate.sarif"
+            "--repo" "${REPO_NAME}"
+            "--commit" "${COMMIT_SHA}"
+            "--product" "${PRODUCT_ID}"
+            "--rules-ref" "${RULES_REF}"
+            "--out-json" "/tmp/aegispay-out/gate/gate-report.json"
+            "--out-md" "/tmp/aegispay-out/gate/gate-summary.md"
+            "--out-sarif" "/tmp/aegispay-out/gate/gate.sarif"
           )
 
-          if [ "${BL_STATUS:-failed}" = "ok" ] && [ -s /tmp/aegispay-gate/betterleaks.json ]; then
-            gate_args+=("--betterleaks-json" "/tmp/aegispay-gate/betterleaks.json")
+          if [ "${BL_STATUS:-failed}" = "ok" ] && [ -s /tmp/aegispay-out/betterleaks/fs.json ]; then
+            gate_args+=("--betterleaks-json" "/tmp/aegispay-out/betterleaks/fs.json")
           fi
-          if [ "${GV_STATUS:-failed}" = "ok" ] && [ -s /tmp/aegispay-gate/govulncheck.sarif ]; then
-            gate_args+=("--govulncheck-sarif" "/tmp/aegispay-gate/govulncheck.sarif")
+          if [ "${BL_GIT_SCANNED:-false}" = "true" ] && [ -s /tmp/aegispay-out/betterleaks/git.json ]; then
+            gate_args+=("--betterleaks-git-json" "/tmp/aegispay-out/betterleaks/git.json")
+          fi
+          if [ "${GV_STATUS:-failed}" = "ok" ] && [ -s /tmp/aegispay-out/govulncheck/govulncheck.sarif ]; then
+            gate_args+=("--govulncheck-sarif" "/tmp/aegispay-out/govulncheck/govulncheck.sarif")
           fi
           if [ "${trivy_status}" = "ok" ]; then
-            gate_args+=("--trivy-json" "/tmp/aegispay-gate/trivy.json")
+            gate_args+=("--trivy-json" "/tmp/aegispay-out/trivy/trivy.json")
           fi
-          if [ "${SG_STATUS:-failed}" = "ok" ] && [ -s /tmp/aegispay-gate/semgrep.sarif ]; then
-            gate_args+=("--semgrep-sarif" "/tmp/aegispay-gate/semgrep.sarif")
+          if [ "${SG_STATUS:-failed}" = "ok" ] && [ -s /tmp/aegispay-out/semgrep/semgrep.sarif ]; then
+            gate_args+=("--semgrep-sarif" "/tmp/aegispay-out/semgrep/semgrep.sarif")
           fi
 
-          if [ -n "${POLICY_PATH}" ] && [ -f "workspace/${POLICY_PATH}" ]; then
-            gate_args+=("--policy" "workspace/${POLICY_PATH}")
+          # Always load policy/exceptions/VEX/baseline strictly from /tmp/aegispay-guardrails (sourced from base on PRs).
+          if [ -n "${POLICY_PATH}" ]; then
+            if [ -f "/tmp/aegispay-guardrails/${POLICY_PATH}" ]; then
+              gate_args+=("--policy" "/tmp/aegispay-guardrails/${POLICY_PATH}")
+            elif [ -z "${PR_BASE_SHA}" ]; then
+              echo "ERROR: declared policy_path '${POLICY_PATH}' does not exist" >&2
+              exit 2
+            fi
           fi
-          if [ -n "${EXCEPTIONS_PATH}" ] && [ -f "workspace/${EXCEPTIONS_PATH}" ]; then
-            gate_args+=("--exceptions" "workspace/${EXCEPTIONS_PATH}")
+          if [ -n "${EXCEPTIONS_PATH}" ] && [ -f "/tmp/aegispay-guardrails/${EXCEPTIONS_PATH}" ]; then
+            gate_args+=("--exceptions" "/tmp/aegispay-guardrails/${EXCEPTIONS_PATH}")
           fi
-          if [ -n "${VEX_PATH}" ] && [ -f "workspace/${VEX_PATH}" ]; then
-            gate_args+=("--vex" "workspace/${VEX_PATH}")
+          if [ -n "${VEX_PATH}" ] && [ -f "/tmp/aegispay-guardrails/${VEX_PATH}" ]; then
+            gate_args+=("--vex" "/tmp/aegispay-guardrails/${VEX_PATH}")
           fi
-          if [ -n "${BASELINE_PATH}" ] && [ -f "workspace/${BASELINE_PATH}" ]; then
-            gate_args+=("--baseline" "workspace/${BASELINE_PATH}")
+          if [ -n "${BASELINE_PATH}" ] && [ -f "/tmp/aegispay-guardrails/${BASELINE_PATH}" ]; then
+            gate_args+=("--baseline" "/tmp/aegispay-guardrails/${BASELINE_PATH}")
           fi
           if [ "${OFFLINE_INTEL}" = "true" ]; then
             gate_args+=("--offline")
@@ -304,16 +420,21 @@ jobs:
           gate_rc=$?
           set -e
 
-          if [ -f /tmp/aegispay-gate/gate-summary.md ]; then
-            cat /tmp/aegispay-gate/gate-summary.md >> "${GITHUB_STEP_SUMMARY}"
+          if [ -f /tmp/aegispay-out/gate/gate-summary.md ]; then
+            cat /tmp/aegispay-out/gate/gate-summary.md >> "${GITHUB_STEP_SUMMARY}"
           fi
 
           exit "${gate_rc}"
 
-      - name: Upload ASPM evidence bundle (JSON, Markdown, SARIF & scanner outputs)
+      - name: Upload ASPM evidence bundle (explicit curated outputs)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact_name }}
-          path: /tmp/aegispay-gate/
+          path: |
+            /tmp/aegispay-out/gate/gate-report.json
+            /tmp/aegispay-out/gate/gate-summary.md
+            /tmp/aegispay-out/gate/gate.sarif
+            /tmp/aegispay-out/gate/scanners-manifest.json
+          if-no-files-found: error
           retention-days: 14
