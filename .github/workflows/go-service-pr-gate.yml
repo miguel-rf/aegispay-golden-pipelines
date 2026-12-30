@@ -261,9 +261,11 @@ jobs:
               fi
             fi
 
-            echo "status=ok" >> "${GITHUB_OUTPUT}"
-            echo "exit_code=${final_rc}" >> "${GITHUB_OUTPUT}"
-            echo "git_scanned=${git_scanned}" >> "${GITHUB_OUTPUT}"
+            {
+              echo "status=ok"
+              echo "exit_code=${final_rc}"
+              echo "git_scanned=${git_scanned}"
+            } >> "${GITHUB_OUTPUT}"
           )
 
       - name: Scanner 2 — govulncheck v1.11.0 (Go symbol reachability SARIF)
