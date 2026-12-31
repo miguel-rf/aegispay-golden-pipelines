@@ -61,9 +61,10 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ inputs.go_version }}
+          check-latest: true
           cache: false
 
-      - name: Start ephemeral API, verify authenticated business coverage & execute OWASP ZAP DAST (fail on High)
+      - name: Start ephemeral API, verify authenticated business coverage & execute OWASP ZAP DAST (fail-closed)
         env:
           API_PKG: ${{ inputs.api_package }}
           DEVTOKEN_PKG: ${{ inputs.devtoken_package }}
@@ -71,9 +72,8 @@ jobs:
           OPENAPI_PATH: ${{ inputs.openapi_path }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/zap-wrk /tmp/zap-runtime
+          mkdir -p /tmp/zap-wrk /tmp/zap-runtime /tmp/zap-sanitized
           chmod 777 /tmp/zap-wrk
-          cp "${OPENAPI_PATH}" /tmp/zap-wrk/openapi.yaml
 
           CGO_ENABLED=0 go build -trimpath -o /tmp/zap-runtime/api "${API_PKG}"
 
@@ -120,6 +120,18 @@ jobs:
           curl -fsS -H "Authorization: Bearer ${auth_hdr_val}" "http://127.0.0.1:8080/v1/audit-events?limit=5" >/dev/null
           echo "Authenticated pre-flight passed across all 4 protected routes (accounts, create payment, get payment, audit events)."
 
+          # Inject real seeded account UUID examples into ZAP's OpenAPI copy so ZAP reaches POST /v1/payments business logic (H-23).
+          awk -v src="${op_id}" -v dst="${set_id}" '
+            { print }
+            /source_account_id:/ { in_src=1; next }
+            in_src && /format: uuid/ { printf "          example: \"%s\"\n", src; in_src=0; next }
+            /destination_account_id:/ { in_dst=1; next }
+            in_dst && /format: uuid/ { printf "          example: \"%s\"\n", dst; in_dst=0; next }
+          ' "${OPENAPI_PATH}" > /tmp/zap-wrk/openapi.yaml
+
+          # Snapshot payment counter before ZAP starts so post-preflight ZAP traffic is measured independently.
+          pre_payments="$(grep -c '"msg":"payment.posted"' /tmp/zap-runtime/api.log || true)"
+
           # Run digest-pinned OWASP ZAP 2.17.1 with Bearer token scoped strictly to loopback hostname 127.0.0.1
           # (ZAP's HttpSenderAuthHeaderListener matches getHostName().contains(ZAP_AUTH_HEADER_SITE) without port)
           # and -silent (no dynamic addon downloads).
@@ -137,37 +149,64 @@ jobs:
           zap_rc=$?
           set -e
 
-          # Sanitize ephemeral Bearer token from generated reports before artifact upload.
-          for rpt in /tmp/zap-wrk/zap-report.json /tmp/zap-wrk/zap-report.html; do
-            if [ -f "${rpt}" ]; then
-              sed -i "s/${auth_hdr_val}/[REDACTED_EPHEMERAL_JWT]/g" "${rpt}"
+          # Sanitize ephemeral Bearer token into a separate verified output directory before any upload is eligible.
+          for rpt_name in zap-report.json zap-report.html; do
+            if [ -f "/tmp/zap-wrk/${rpt_name}" ]; then
+              sed "s/${auth_hdr_val}/[REDACTED_EPHEMERAL_JWT]/g" "/tmp/zap-wrk/${rpt_name}" > "/tmp/zap-sanitized/${rpt_name}"
+              if grep -qF "${auth_hdr_val}" "/tmp/zap-sanitized/${rpt_name}"; then
+                rm -f "/tmp/zap-sanitized/${rpt_name}"
+                echo "ERROR: failed to redact ephemeral JWT from ${rpt_name}" >&2
+                exit 1
+              fi
             fi
           done
 
-          if [ ! -s /tmp/zap-wrk/zap-report.json ]; then
+          # H-19: verify the target API survived the scan without crashing or panicking.
+          if ! curl -fsS --max-time 5 http://127.0.0.1:8080/readyz >/dev/null || grep -aqi 'panic:' /tmp/zap-runtime/api.log; then
+            echo "BLOCKED: target API died or panicked during OWASP ZAP scan" >&2
+            tail -n 40 /tmp/zap-runtime/api.log >&2 || true
+            exit 1
+          fi
+
+          if [ ! -s /tmp/zap-sanitized/zap-report.json ]; then
             echo "ERROR: ZAP did not produce zap-report.json (exit=${zap_rc})" >&2
             exit 1
           fi
-          jq empty /tmp/zap-wrk/zap-report.json
 
-          high_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) >= 3)] | length' /tmp/zap-wrk/zap-report.json)"
-          med_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) == 2)] | length' /tmp/zap-wrk/zap-report.json)"
-          low_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) == 1)] | length' /tmp/zap-wrk/zap-report.json)"
-          zap_401_instances="$(jq '[.site[]?.alerts[]?.instances[]? | select(.evidence == "401")] | length' /tmp/zap-wrk/zap-report.json)"
+          # Strict structural validation of ZAP JSON envelope (rejects empty objects or malformed riskcode).
+          jq -es '
+            def valid_alert:
+              type == "object" and
+              (.riskcode | tostring | test("^[0-3]$"));
+            def valid_site:
+              type == "object" and (.alerts | type == "array") and
+              all(.alerts[]; valid_alert);
+            length == 1 and
+            (.[0] | type == "object" and (.site | type == "array") and
+              all(.site[]; valid_site))
+          ' /tmp/zap-sanitized/zap-report.json >/dev/null
+
+          high_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) >= 3)] | length' /tmp/zap-sanitized/zap-report.json)"
+          med_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) == 2)] | length' /tmp/zap-sanitized/zap-report.json)"
+          low_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) == 1)] | length' /tmp/zap-sanitized/zap-report.json)"
+          zap_401_instances="$(jq '[.site[]?.alerts[]?.instances[]? | select(.evidence == "401")] | length' /tmp/zap-sanitized/zap-report.json)"
           auth_failures="$(grep -c 'security.auth_failed' /tmp/zap-runtime/api.log || true)"
+          post_payments="$(grep -c '"msg":"payment.posted"' /tmp/zap-runtime/api.log || true)"
+          zap_payments=$((post_payments - pre_payments))
+          idem_conflicts="$(grep -c 'security.idempotency_conflict' /tmp/zap-runtime/api.log || true)"
           biz_404_logged="$(grep -c 'security.access_not_found_or_denied' /tmp/zap-runtime/api.log || true)"
           rate_429_logged="$(grep -c 'security.rate_limited' /tmp/zap-runtime/api.log || true)"
 
-          echo "OWASP ZAP summary -> rc=${zap_rc} High=${high_alerts} Medium=${med_alerts} Low=${low_alerts} auth_401_logged=${auth_failures} zap_401_instances=${zap_401_instances} biz_404_logged=${biz_404_logged} rate_429_logged=${rate_429_logged}"
+          echo "OWASP ZAP summary -> rc=${zap_rc} High=${high_alerts} Medium=${med_alerts} Low=${low_alerts} auth_401_logged=${auth_failures} zap_401_instances=${zap_401_instances} zap_payments_created=${zap_payments} idem_409_logged=${idem_conflicts} biz_404_logged=${biz_404_logged} rate_429_logged=${rate_429_logged}"
 
           {
             echo "## OWASP ZAP Authenticated OpenAPI DAST"
             echo ""
-            echo "* **Target:** ephemeral loopback \`aegispay-api --memory\` (Bearer JWT scoped to \`127.0.0.1\`)"
+            echo "* **Target:** ephemeral loopback \`aegispay-api --memory\` (Bearer JWT scoped to \`127.0.0.1\`, liveness verified post-scan)"
             echo "* **Pre-flight business coverage:** 4/4 protected routes verified (\`/v1/accounts\`, \`POST /v1/payments\`, \`GET /v1/payments/{id}\`, \`/v1/audit-events\`)"
             echo "* **Alerts:** \`${high_alerts}\` High (blocking) · \`${med_alerts}\` Medium · \`${low_alerts}\` Low"
-            echo "* **Authenticated scan proof:** \`${auth_failures}\` unauthenticated \`401\` API logs · \`${zap_401_instances}\` ZAP \`401\` instances · \`${biz_404_logged}\` post-auth \`404\` logs · \`${rate_429_logged}\` fairness \`429\` logs"
-            echo "* **ZAP exit code:** \`${zap_rc}\` · **Gate rule:** fails (\`exit 1\`) on any \`High\` alert (\`riskcode >= 3\`), unauthenticated \`401\` regression, or operational ZAP error"
+            echo "* **Post-preflight ZAP traffic proof:** \`${zap_payments}\` payment(s) created by ZAP · \`${idem_conflicts}\` \`409\` idempotency conflicts · \`${auth_failures}\` \`401\` API logs · \`${zap_401_instances}\` ZAP \`401\` instances · \`${biz_404_logged}\` \`404\` logs · \`${rate_429_logged}\` \`429\` logs"
+            echo "* **ZAP exit code:** \`${zap_rc}\` · **Gate rule:** fails (\`exit 1\`) on any \`High\` alert (\`riskcode >= 3\`), target crash/panic, zero ZAP payments created, unauthenticated \`401\` regression, or operational ZAP error"
           } >> "${GITHUB_STEP_SUMMARY}"
 
           if [ "${zap_rc}" -ne 0 ] && [ "${zap_rc}" -ne 2 ]; then
@@ -178,18 +217,22 @@ jobs:
             echo "BLOCKED: OWASP ZAP hit unauthenticated 401 responses (auth_401_logged=${auth_failures}, zap_401_instances=${zap_401_instances}); bearer header was not applied" >&2
             exit 1
           fi
+          if [ "${zap_payments}" -lt 1 ]; then
+            echo "BLOCKED: OWASP ZAP did not exercise POST /v1/payments past validation (zap_payments_created=${zap_payments})" >&2
+            exit 1
+          fi
           if [ "${high_alerts}" -gt 0 ]; then
             echo "BLOCKED: OWASP ZAP reported ${high_alerts} High-risk alert(s)" >&2
             exit 1
           fi
 
-      - name: Upload sanitized ZAP DAST report
+      - name: Upload sanitized ZAP DAST report (verified redacted directory only)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact_name }}
           path: |
-            /tmp/zap-wrk/zap-report.json
-            /tmp/zap-wrk/zap-report.html
+            /tmp/zap-sanitized/zap-report.json
+            /tmp/zap-sanitized/zap-report.html
           if-no-files-found: error
           retention-days: 14
