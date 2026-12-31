@@ -40,6 +40,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
+          check-latest: true
           cache: false
 
       - name: Run actionlint v1.7.12 on all workflows
@@ -58,12 +59,12 @@ jobs:
           /tmp/zizmor --version
           /tmp/zizmor --offline --persona=auditor .github/workflows/
 
-      - name: Run Betterleaks v2.0.3 check
+      - name: Run Betterleaks v2.0.3 check (--no-allow-signatures)
         run: |
           set -euo pipefail
           go install github.com/betterleaks/betterleaks/v2@v2.0.3
           betterleaks config check --config .betterleaks.toml
-          betterleaks fs . --config .betterleaks.toml --redact --exit-code 10
+          betterleaks fs . --config .betterleaks.toml --no-allow-signatures --redact --exit-code 10
 
       - name: Verify custom Semgrep fintech security rules (digest-pinned, --network=none)
         run: |
@@ -74,7 +75,7 @@ jobs:
             semgrep --test --metrics=off --disable-version-check \
               --config /rules/go-fintech-security.yaml /rules/go-fintech-security.go
 
-      - name: Self-test ZAP JSON High-risk gate evaluator (negative + positive synthetic reports)
+      - name: Self-test ZAP JSON schema & High-risk gate evaluator (positive, negative & malformed reports)
         run: |
           set -euo pipefail
           tmp_zap="$(mktemp -d)"
@@ -86,9 +87,33 @@ jobs:
           cat <<'EOF' > "${tmp_zap}/warn.json"
           {"site":[{"alerts":[{"alert":"Cross-Origin-Resource-Policy Header Missing","riskcode":"1","riskdesc":"Low (Medium)"}]}]}
           EOF
+          cat <<'EOF' > "${tmp_zap}/empty_obj.json"
+          {}
+          EOF
+
+          validate_zap_schema() {
+            jq -es '
+              def valid_alert:
+                type == "object" and
+                (.riskcode | tostring | test("^[0-3]$"));
+              def valid_site:
+                type == "object" and (.alerts | type == "array") and
+                all(.alerts[]; valid_alert);
+              length == 1 and
+              (.[0] | type == "object" and (.site | type == "array") and
+                all(.site[]; valid_site))
+            ' "$1" >/dev/null
+          }
+
+          validate_zap_schema "${tmp_zap}/high.json"
+          validate_zap_schema "${tmp_zap}/warn.json"
+          if validate_zap_schema "${tmp_zap}/empty_obj.json"; then
+            echo "ERROR: empty JSON object unexpectedly passed ZAP schema validator" >&2
+            exit 1
+          fi
 
           high_cnt="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) >= 3)] | length' "${tmp_zap}/high.json")"
           warn_cnt="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) >= 3)] | length' "${tmp_zap}/warn.json")"
-          echo "ZAP gate self-test -> high_report_count=${high_cnt} (expected 1), warn_report_count=${warn_cnt} (expected 0)"
+          echo "ZAP gate self-test -> high_report_count=${high_cnt} (expected 1), warn_report_count=${warn_cnt} (expected 0), empty_obj_rejected=true"
           test "${high_cnt}" -eq 1
           test "${warn_cnt}" -eq 0
