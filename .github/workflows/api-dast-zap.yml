@@ -120,12 +120,14 @@ jobs:
           curl -fsS -H "Authorization: Bearer ${auth_hdr_val}" "http://127.0.0.1:8080/v1/audit-events?limit=5" >/dev/null
           echo "Authenticated pre-flight passed across all 4 protected routes (accounts, create payment, get payment, audit events)."
 
-          # Run digest-pinned OWASP ZAP 2.17.1 with Bearer token scoped strictly to 127.0.0.1:8080 and -silent (no dynamic addon downloads).
+          # Run digest-pinned OWASP ZAP 2.17.1 with Bearer token scoped strictly to loopback hostname 127.0.0.1
+          # (ZAP's HttpSenderAuthHeaderListener matches getHostName().contains(ZAP_AUTH_HEADER_SITE) without port)
+          # and -silent (no dynamic addon downloads).
           set +e
           docker run --rm --network=host \
             -e "ZAP_AUTH_HEADER=Authorization" \
             -e "ZAP_AUTH_HEADER_VALUE=Bearer ${auth_hdr_val}" \
-            -e "ZAP_AUTH_HEADER_SITE=127.0.0.1:8080" \
+            -e "ZAP_AUTH_HEADER_SITE=127.0.0.1" \
             -v /tmp/zap-wrk:/zap/wrk:rw \
             ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c \
             zap-api-scan.py -t /zap/wrk/openapi.yaml -f openapi \
@@ -151,23 +153,30 @@ jobs:
           high_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) >= 3)] | length' /tmp/zap-wrk/zap-report.json)"
           med_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) == 2)] | length' /tmp/zap-wrk/zap-report.json)"
           low_alerts="$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) == 1)] | length' /tmp/zap-wrk/zap-report.json)"
+          zap_401_instances="$(jq '[.site[]?.alerts[]?.instances[]? | select(.evidence == "401")] | length' /tmp/zap-wrk/zap-report.json)"
           auth_failures="$(grep -c 'security.auth_failed' /tmp/zap-runtime/api.log || true)"
+          biz_404_logged="$(grep -c 'security.access_not_found_or_denied' /tmp/zap-runtime/api.log || true)"
+          rate_429_logged="$(grep -c 'security.rate_limited' /tmp/zap-runtime/api.log || true)"
 
-          echo "OWASP ZAP summary -> rc=${zap_rc} High=${high_alerts} Medium=${med_alerts} Low=${low_alerts} auth_401_logged=${auth_failures}"
+          echo "OWASP ZAP summary -> rc=${zap_rc} High=${high_alerts} Medium=${med_alerts} Low=${low_alerts} auth_401_logged=${auth_failures} zap_401_instances=${zap_401_instances} biz_404_logged=${biz_404_logged} rate_429_logged=${rate_429_logged}"
 
           {
             echo "## OWASP ZAP Authenticated OpenAPI DAST"
             echo ""
-            echo "* **Target:** ephemeral loopback \`aegispay-api --memory\` (Bearer JWT scoped to \`127.0.0.1:8080\`)"
+            echo "* **Target:** ephemeral loopback \`aegispay-api --memory\` (Bearer JWT scoped to \`127.0.0.1\`)"
             echo "* **Pre-flight business coverage:** 4/4 protected routes verified (\`/v1/accounts\`, \`POST /v1/payments\`, \`GET /v1/payments/{id}\`, \`/v1/audit-events\`)"
             echo "* **Alerts:** \`${high_alerts}\` High (blocking) · \`${med_alerts}\` Medium · \`${low_alerts}\` Low"
-            echo "* **Unauthenticated 401 responses logged during scan:** \`${auth_failures}\`"
-            echo "* **ZAP exit code:** \`${zap_rc}\` · **Gate rule:** fails (\`exit 1\`) on any \`High\` alert (\`riskcode >= 3\`) or operational ZAP error"
+            echo "* **Authenticated scan proof:** \`${auth_failures}\` unauthenticated \`401\` API logs · \`${zap_401_instances}\` ZAP \`401\` instances · \`${biz_404_logged}\` post-auth \`404\` logs · \`${rate_429_logged}\` fairness \`429\` logs"
+            echo "* **ZAP exit code:** \`${zap_rc}\` · **Gate rule:** fails (\`exit 1\`) on any \`High\` alert (\`riskcode >= 3\`), unauthenticated \`401\` regression, or operational ZAP error"
           } >> "${GITHUB_STEP_SUMMARY}"
 
           if [ "${zap_rc}" -ne 0 ] && [ "${zap_rc}" -ne 2 ]; then
             echo "ERROR: ZAP operational failure (exit=${zap_rc})" >&2
             exit "${zap_rc}"
+          fi
+          if [ "${auth_failures}" -gt 0 ] || [ "${zap_401_instances}" -gt 0 ]; then
+            echo "BLOCKED: OWASP ZAP hit unauthenticated 401 responses (auth_401_logged=${auth_failures}, zap_401_instances=${zap_401_instances}); bearer header was not applied" >&2
+            exit 1
           fi
           if [ "${high_alerts}" -gt 0 ]; then
             echo "BLOCKED: OWASP ZAP reported ${high_alerts} High-risk alert(s)" >&2
